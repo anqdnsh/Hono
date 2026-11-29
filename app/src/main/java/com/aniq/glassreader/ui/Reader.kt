@@ -483,10 +483,10 @@ private fun ReaderBody(
                 else -> grabY.coerceIn(0f, fullH) to 0
             }
             val t = when {
-                !spread && dir > 0 -> CurlTurn(1, Offset(fullW, y), Offset(-fullW, y), lean)
-                !spread -> CurlTurn(-1, Offset(-fullW, y), Offset(fullW, y), lean)
-                dir > 0 -> CurlTurn(1, Offset(halfW, y), Offset(-halfW, y), lean)
-                else -> CurlTurn(-1, Offset(0f, y), Offset(fullW, y), lean)
+                !spread && dir > 0 -> CurlTurn(1, Offset(fullW, y), Offset(-fullW, y), lean, 0f, fullH)
+                !spread -> CurlTurn(-1, Offset(-fullW, y), Offset(fullW, y), lean, 0f, fullH)
+                dir > 0 -> CurlTurn(1, Offset(halfW, y), Offset(-halfW, y), lean, 0f, fullH)
+                else -> CurlTurn(-1, Offset(0f, y), Offset(fullW, y), lean, halfW, fullH)
             }
             curlTarget = target.start; curl = t
             return t

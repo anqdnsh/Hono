@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asAndroidPath
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.toArgb
@@ -36,10 +37,11 @@ import kotlin.math.min
  * Coordinates are the sheet's own: [hinge] is the spine's x, [corner] the free edge's x.
  * [p] is where the grabbed point is now (null = lying flat).
  * [contentBack]: true = the back of the sheet is real content laid out mirrored on the other side of
- * the spine (a two-page spread); false = plain paper with the front faintly showing through.
+ * the spine (a two-page spread); false = plain paper.
  *
  * Shading is matte paper: a warm contact shadow where the sheet meets the page beneath, a soft cast
- * shadow under the flap, light falling off across the bend (no shine) and a fine grain. All of it
+ * shadow under the flap, light falling off across the bend (no shine) and a fine grain. No blur and
+ * no offscreen layers, so it holds 120 Hz. All of it
  * fades out as the sheet rests or lands, so no dark band is left on the new page.
  */
 fun Modifier.pageCurl(
@@ -91,7 +93,6 @@ fun Modifier.pageCurl(
     val shade = ((pt - land).getDistance() / (sheetW * 0.22f)).coerceIn(0f, 1f) *
         (len / (sheetW * 0.06f)).coerceIn(0f, 1f)
     val tint = if (dark) Color.Black else Color(0xFF1E140A)
-    val big = size.width * 3f
 
     // 1. warm contact shadow on the page beneath, hugging the fold
     if (cut.size >= 3 && shade > 0f) clipPath(poly(cut)) {
@@ -102,7 +103,7 @@ fun Modifier.pageCurl(
                 0f to tint.copy(alpha = a), 0.3f to tint.copy(alpha = a * 0.35f), 1f to Color.Transparent,
                 start = m, end = m + n * sw,
             ),
-            Offset(-big, -big), androidx.compose.ui.geometry.Size(big * 3, big * 3),
+            Offset(left, 0f), androidx.compose.ui.geometry.Size(sheetW, h),
         )
     }
 
@@ -115,32 +116,23 @@ fun Modifier.pageCurl(
     val flapPath = poly(flap)
     val back = if (dark) lerp(paper, Color.White, 0.05f) else lerp(paper, Color.Black, 0.035f)
 
-    // 3. soft shadow the lifted flap casts onto the flat page
-    if (shade > 0f) drawIntoCanvas { cv ->
-        val sp = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            color = back.toArgb()
-            setShadowLayer(
-                (8.dp.toPx() + fold * 0.10f), -n.x * 4.dp.toPx(), -n.y * 4.dp.toPx(),
-                Color.Black.copy(alpha = 0.28f * shade).toArgb(),
-            )
-        }
-        cv.nativeCanvas.drawPath(flapPath.asAndroidPath(), sp)
+    val fb = flapPath.getBounds()
+    val fTop = Offset(fb.left - 2f, fb.top - 2f); val fSize = androidx.compose.ui.geometry.Size(fb.width + 4f, fb.height + 4f)
+
+    // 3. soft shadow the lifted flap casts onto the flat page: two offset fills, no blur (cheap at 120 Hz)
+    if (shade > 0f) clipRect(left, 0f, right, h) {
+        val o1 = -n * 2.5.dp.toPx(); val o2 = -n * 6.dp.toPx()
+        withTransform({ translate(o2.x, o2.y) }) { drawPath(flapPath, Color.Black.copy(alpha = 0.07f * shade)) }
+        withTransform({ translate(o1.x, o1.y) }) { drawPath(flapPath, Color.Black.copy(alpha = 0.10f * shade)) }
     }
 
     // 4. the back of the sheet
     clipPath(flapPath) {
-        drawRect(back, Offset(-big, -big), androidx.compose.ui.geometry.Size(big * 3, big * 3))
+        drawRect(back, fTop, fSize)
         if (contentBack) {
             // the next page, printed on the reverse: mirror across the spine, then fold
             val e2 = re + 2 * hinge * ra; val f2 = rf + 2 * hinge * rb
             withTransform({ transform(affine(-ra, -rb, rb, rd, e2, f2)) }) { this@drawWithContent.drawContent() }
-        } else {
-            // the front's ink showing faintly through the paper, mirrored by the fold
-            drawIntoCanvas { cv ->
-                cv.saveLayer(Rect(-big, -big, big * 2, big * 2), Paint().apply { alpha = if (dark) 0.07f else 0.09f })
-                withTransform({ transform(affine(ra, rb, rb, rd, re, rf)) }) { this@drawWithContent.drawContent() }
-                cv.restore()
-            }
         }
         if (shade > 0f) {
             // matte bend: darkest in the crease, light falling off across the curve, no highlight
@@ -156,13 +148,13 @@ fun Modifier.pageCurl(
                     1f to tint.copy(alpha = 0.06f * k),
                     start = m, end = m - n * ew,
                 ),
-                Offset(-big, -big), androidx.compose.ui.geometry.Size(big * 3, big * 3),
+                fTop, fSize,
             )
         }
         // fine paper grain so the back reads as paper, not plastic
         drawIntoCanvas { cv ->
             val g = grainPaint(); g.alpha = if (dark) 110 else 255
-            cv.nativeCanvas.drawRect(-big, -big, big * 2, big * 2, g)
+            cv.nativeCanvas.drawRect(fb.left, fb.top, fb.right, fb.bottom, g)
         }
     }
     // 5. a hairline round the flap so its edge reads against the page beneath
@@ -231,8 +223,25 @@ private fun clip(poly: List<Offset>, m: Offset, n: Offset, keep: Boolean): List<
  * a little toward the page's middle as it travels, like real paper.
  * [p] is animated by the finger and by the settle spring.
  */
-class CurlTurn(val dir: Int, val start: Offset, val end: Offset, val lean: Int = -1) {
+class CurlTurn(
+    val dir: Int, val start: Offset, val end: Offset, val lean: Int = -1,
+    /** Spine x and page height in the same coordinates as [start]; used to keep the point within reach. */
+    private val hinge: Float = Float.NaN, private val height: Float = Float.NaN,
+) {
     val p: Animatable<Offset, AnimationVector2D> = Animatable(start, Offset.VectorConverter)
+
+    /** Paper doesn't stretch: the grabbed point can't get further from either spine end than at rest. */
+    private fun reach(q: Offset): Offset {
+        if (hinge.isNaN() || height.isNaN()) return q
+        var t = q
+        repeat(2) {
+            for (s in arrayOf(Offset(hinge, 0f), Offset(hinge, height))) {
+                val r = (start - s).getDistance(); val d = t - s; val l = d.getDistance()
+                if (l > r && l > 0f) t = s + d * (r / l)
+            }
+        }
+        return t
+    }
     var completing = false
     /** The haptic was already played (when the turn was decided), so landing stays silent. */
     var quiet = false
@@ -241,7 +250,8 @@ class CurlTurn(val dir: Int, val start: Offset, val end: Offset, val lean: Int =
     suspend fun follow(dx: Float, dy: Float) {
         val lift = kotlin.math.abs(dx) * (if (lean == 0) 0f else 0.10f) * lean
         val follow = if (lean == 0) 0.6f else 0.85f
-        p.snapTo(Offset(start.x + dx, start.y + dy * follow + lift))
+        // clamped here (not only when drawing) so a release springs back from exactly what's on screen
+        p.snapTo(reach(Offset(start.x + dx, start.y + dy * follow + lift)))
     }
 
     /** How far through the turn it is, 0..1. */
